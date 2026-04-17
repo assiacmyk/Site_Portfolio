@@ -1,0 +1,1020 @@
+---
+title: "Projet Risque Bancaire"
+author: "ALI_Kinaza_AOUIMEUR_Assia_EMS21"
+date: "2026-01-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+*Objectif: Ce projet de risque bancaire se sciende en 2 parties. Dans un premier temps, l'objetif est de faire un suivie de scoring entre 2 périodes, 2023  et une periode de référence. Afin de comparer ces deux périodes.*
+
+##----- 1.	Effectuer un suivi du score sur la période 2023 (bt2023) en comparaison avec la période de référence
+les colonnes clés : note_score, classe_risque_NDD, defaut_12M, XE_EXP_B2
+Le modèle existe déjà est é été produit avec une regression logistique qui combine les variables _VAL pour produire le SCORE.
+Ce score est ensuite transformé en note_score et en classe_risque_NDD
+
+Notre mission est de vérifier que ce modèle reste performant en 2023.
+S'assurer qu'il n'y a pas de dérive (les données n'ont pas trop changé).
+Ainsi, nous pourrons valider que les prédictions sont toujours fiables.
+# PHASE 1 : PRÉPARATION DES DONNÉES
+
+```{r chargement}
+library(haven)
+library(tidyverse)
+library(skimr)
+
+btref <- read_sas("C:/Users/kinaz/Downloads/btref.sas7bdat", NULL)
+bt2023 <- read_sas("C:/Users/kinaz/Downloads/bt2023.sas7bdat", NULL)
+
+# Vérification
+sum(is.na(btref))
+sum(is.na(bt2023))
+```
+
+---
+
+# PHASE 2 : STABILITÉ DES VARIABLES D'ENTRÉE (IS)
+
+## 2.1 IS pour variables caractères (_MOD)
+
+```{r IS_MOD}
+var_car <- names(btref)[grepl("MOD$", names(btref))]
+
+# Distribution référence
+freq_ref <- btref %>%
+  select(all_of(var_car)) %>%
+  pivot_longer(cols = everything(), names_to = "variable", values_to = "modalite") %>%
+  count(variable, modalite) %>%
+  group_by(variable) %>%
+  mutate(pct_ref = n / sum(n) * 100) %>%
+  ungroup()
+
+# Distribution 2023
+freq_2023 <- bt2023 %>%
+  select(all_of(var_car)) %>%
+  pivot_longer(cols = everything(), names_to = "variable", values_to = "modalite") %>%
+  count(variable, modalite) %>%
+  group_by(variable) %>%
+  mutate(pct_2023 = n / sum(n) * 100) %>%
+  ungroup()
+
+# Fusion et calcul IS
+freq_mod <- full_join(freq_ref, freq_2023, by = c("variable", "modalite")) %>%
+  mutate(
+    pct_ref = replace_na(pct_ref, 0.0001),
+    pct_2023 = replace_na(pct_2023, 0.0001),
+    contribution = (pct_2023 - pct_ref) * log(pct_2023 / pct_ref)
+  )
+
+IS_variables_MOD <- freq_mod %>%
+  group_by(variable) %>%
+  summarise(IS = sum(contribution)) %>%
+  arrange(desc(IS))
+
+print("IS des variables caractères:")
+print(IS_variables_MOD)
+```
+
+**Interprétation:** Variables avec IS > 10% montrent une dérive modérée, IS > 25% une dérive importante.
+Ici, la variable 'APPORT_MOD' qui fait référence à la modalité du taux d'apport avec un IS de 22% est celle montrant une dérive entre les deux période presque importante. 
+
+## 2.2 IS pour variables numériques (_VAL)
+
+```{r IS_VAL}
+var_num <- names(btref)[grepl("VAL$", names(btref))]
+
+calculer_freq_bins <- function(var_name) {
+  breaks <- quantile(btref[[var_name]], probs = seq(0, 1, 0.1), na.rm = TRUE)
+  breaks <- unique(breaks)
+  if (length(breaks) < 2) return(NULL)
+  
+  bin_ref <- cut(btref[[var_name]], breaks = breaks, include.lowest = TRUE) %>% as.character()
+  bin_2023 <- cut(bt2023[[var_name]], breaks = breaks, include.lowest = TRUE) %>% as.character()
+  
+  df_ref <- data.frame(modalite = bin_ref) %>%
+    count(modalite) %>%
+    mutate(pct_ref = n / sum(n) * 100, variable = var_name) %>%
+    select(-n)
+  
+  df_2023 <- data.frame(modalite = bin_2023) %>%
+    count(modalite) %>%
+    mutate(pct_2023 = n / sum(n) * 100, variable = var_name) %>%
+    select(-n)
+  
+  full_join(df_ref, df_2023, by = c("variable", "modalite"))
+}
+
+freq_all <- map_dfr(var_num, calculer_freq_bins)
+
+IS_variables_VAL <- freq_all %>%
+  mutate(
+    pct_ref = ifelse(pct_ref == 0, 0.0001, pct_ref),
+    pct_2023 = ifelse(pct_2023 == 0, 0.0001, pct_2023),
+    contribution = (pct_2023 - pct_ref) * log(pct_2023 / pct_ref)
+  ) %>%
+  group_by(variable) %>%
+  summarise(IS = sum(contribution)) %>%
+  arrange(desc(IS))
+
+print("IS des variables numériques:")
+print(IS_variables_VAL)
+```
+Ici, la variable montrant une dérivé modéré mais tout de même notable est la variable APPORT_VAL (score associé au taux d'apport) en effet, son IS est de 20.8%. Cela est en accord  avec la variable APPORT_MOD ci-dessus étant donnée le lien entre les deux variable.
+
+## 2.3 IS de la note de score
+
+```{r IS_score}
+# Découpage en classes
+breaks_score <- quantile(btref$note_score, probs = seq(0, 1, 0.1), na.rm = TRUE)
+breaks_score <- unique(breaks_score)
+
+btref_score <- btref %>%
+  mutate(classe_score = cut(note_score, breaks = breaks_score, include.lowest = TRUE))
+
+bt2023_score <- bt2023 %>%
+  mutate(classe_score = cut(note_score, breaks = breaks_score, include.lowest = TRUE))
+
+# Calcul IS
+freq_score_ref <- btref_score %>%
+  count(classe_score) %>%
+  mutate(pct_ref = n / sum(n) * 100)
+
+freq_score_2023 <- bt2023_score %>%
+  count(classe_score) %>%
+  mutate(pct_2023 = n / sum(n) * 100)
+
+IS_score <- full_join(freq_score_ref, freq_score_2023, by = "classe_score") %>%
+  mutate(
+    pct_ref = replace_na(pct_ref, 0.0001),
+    pct_2023 = replace_na(pct_2023, 0.0001),
+    contribution = (pct_2023 - pct_ref) * log(pct_2023 / pct_ref)
+  ) %>%
+  summarise(IS = sum(contribution))
+
+print(paste("IS de la note de score:", round(IS_score$IS, 4)))
+```
+**Conclusion IS:** Un IS < 10% indique une stabilité du score.
+Il s'agit du résultat final produit par un modèle statistique.On vérifie si la *distribution* des scores a changé entre ref et 2023. L’indice de stabilité de la note de score entre l’année de référence et 2023 est de 10,8 %, indiquant une *légère dérive* de la distribution. Cette évolution reste modérée mais *dépasse* le seuil de stabilité usuel. Une surveillance renforcée du score est recommandée.
+
+---
+
+# PHASE 3 : DISTRIBUTION DES SCORES
+
+```{r distribution_scores}
+# Comparaison graphique
+ggplot() +
+  geom_density(data = btref, aes(x = note_score, fill = "Référence"), alpha = 0.5) +
+  geom_density(data = bt2023, aes(x = note_score, fill = "2023"), alpha = 0.5) +
+  labs(title = "Distribution des notes de score", x = "Note de score", y = "Densité") +
+  theme_minimal()
+
+# Statistiques descriptives
+print("Statistiques Référence:")
+summary(btref$note_score)
+print("Statistiques 2023:")
+summary(bt2023$note_score)
+```
+La segmentation du score reste stable, il n’y a pas de changement structurel de population.Pas de dérive extrême, pas de concentration anormale sur les très bons scores.
+Interprétation des quartil: 
+une hausse de la médiane (+0,25) : Amélioration globale du score
+
+Q1 montre plus fortement une hausse  que Q3, cela témoigne donc d'une mélioration surtout sur les bas scores
+
+Écart interquartile :
+Sur la base de référence il est de *1.25* et en 2023 de *1.05*.Ceci montre une population légèrement plus homogène.
+
+La distribution des notes de score en 2023 présente un léger décalage vers des valeurs plus élevées par rapport à la population de référence. Cela traduit d'une amélioration modérée du profil de risque. 
+Les formes de distribution restent très proches, sans modification structurelle notable. 
+Les statistiques descriptives confirment cette évolution, avec une hausse de la médiane et une dispersion légèrement réduite. Ces éléments sont cohérents avec un indice de stabilité de 10,8 %, indiquant une dérive modérée du score, sans remise en cause de sa validité.
+
+---
+
+# PHASE 4 : TAUX DE DÉFAUT PAR MODALITÉ
+Cette étape est cruciale car elle permet de vérifier si le pouvoir prédictif des variables est toujours le même. Alors que l'IS mesurait si la population avait changé, ici on  mesure si le comportement de risque a changé.
+```{r taux_defaut_modalites}
+# Fonction pour calculer taux de défaut par variable
+calculer_taux_defaut <- function(data, var_name, periode) {
+  data %>%
+    group_by(!!sym(var_name)) %>%
+    summarise(
+      nb_total = n(),
+      nb_defaut = sum(defaut_12M),
+      taux_defaut = nb_defaut / nb_total * 100
+    ) %>%
+    mutate(
+      variable = var_name,
+      periode = periode
+    ) %>%
+    rename(modalite = !!sym(var_name))
+}
+
+# Pour toutes les variables MOD
+taux_defaut_list <- map(var_car, function(v) {
+  ref <- calculer_taux_defaut(btref, v, "Référence")
+  t2023 <- calculer_taux_defaut(bt2023, v, "2023")
+  bind_rows(ref, t2023)
+})
+
+taux_defaut_complet <- bind_rows(taux_defaut_list)
+
+# Comparaison ref vs 2023
+comparaison_defaut <- taux_defaut_complet %>%
+  select(variable, modalite, periode, taux_defaut) %>%
+  pivot_wider(names_from = periode, values_from = taux_defaut) %>%
+  mutate(variation = `2023` - Référence)
+
+print("Taux de défaut par modalité (extrait):")
+comparaison_defaut
+```
+Chaque ligne correspond à une catégorie par exemple : STATUT_AFF_ANC_IMP_MOD	AVEC_IMP_BON_STATUT	
+STATUT_AFF_ANC_IMP_MOD	AVEC_IMP_MAUVAIS_STATUT	
+STATUT_AFF_ANC_IMP_MOD	SANS_IMP_BON_STATUT
+
+Si les taux sont proches : La relation entre cette modalité et le risque est stable. Le modèle "comprend" toujours cette catégorie de la même manière.
+
+Si les taux divergent fortement : Le comportement a changé.
+
+La colonne "variation" (L'indicateur de dérive) est celle avec lequelle on porte notre diagnostic :
+
+*-Variation proche de 0* : Stabilité parfaite.
+*-Variation positive (ex: +3.5)* : La modalité est plus risquée aujourd'hui. Si le modèle ne donne pas un score plus élevé à ces personnes, il va sous-estimer le risque.
+*Variation négative (ex: -2.1)* : La modalité est moins risquée. Le modèle risque d'être trop sévère avec ces clients.
+La modalié 'STATUT_AFF_ANC_IMP_MOD' qui fait référence STATUT_AFF_ANC_IMP_MOD	aux Modalité lié au statut et aux impayés indique une variation de -5.318000566. Il s'agit de la variation la plus élévé et montre que la modalité est moins risquée. Le modèle risque d'être trop sévère avec ces clients.
+---
+
+# PHASE 5 : INDICE DE GINI
+La courbe ROC mesure la capacité du modèle à ordonner le risque. Plus la courbe "monte" rapidement vers le coin supérieur gauche, meilleur est le modèle pour distinguer un bon d'un mauvais payeur.
+
+```{r gini}
+library(pROC)
+
+# Calcul du Gini (2 * AUC - 1)
+roc_ref <- roc(btref$defaut_12M, btref$note_score, quiet = TRUE)
+gini_ref <- 2 * auc(roc_ref) - 1
+
+roc_2023 <- roc(bt2023$defaut_12M, bt2023$note_score, quiet = TRUE)
+gini_2023 <- 2 * auc(roc_2023) - 1
+
+print(paste("Gini Référence:", round(gini_ref, 4)))
+print(paste("Gini 2023:", round(gini_2023, 4)))
+
+# Courbe ROC
+plot(roc_ref, col = "blue", main = "Courbes ROC")
+plot(roc_2023, col = "red", add = TRUE)
+legend("bottomright", legend = c("Référence", "2023"), col = c("blue", "red"), lwd = 2)
+```
+
+**Interprétation:** Un Gini > 0.60 est considéré comme bon. Superposition quasi-parfaite : Les courbes bleue (Référence) et rouge (2023) sont presque confondues.
+
+Le modèle reste bon. Même si la population a changé ( IS élevé), le modèle reste tout aussi capable de séparer les "bons" des "mauvais" en 2023 qu'à l'époque de la référence.
+
+le modèle conserve un excellent pouvoir discriminant avec un coefficient de Gini stable à 0.60 (perte de seulement 1% par rapport à la référence). Le modèle sait toujours identifier les profils à risque.
+---
+
+# PHASE 6 : COURBE DE LIFT
+
+```{r lift}
+calculer_lift <- function(data, titre) {
+  data_sorted <- data %>%
+    arrange(desc(note_score)) %>%
+    mutate(
+      decile = ntile(desc(note_score), 10),
+      cum_pop = row_number() / n(),
+      cum_defauts = cumsum(defaut_12M) / sum(defaut_12M)
+    )
+  
+  lift_table <- data_sorted %>%
+    group_by(decile) %>%
+    summarise(
+      pct_pop = n() / nrow(data) * 100,
+      pct_defauts = sum(defaut_12M) / sum(data$defaut_12M) * 100,
+      lift = (sum(defaut_12M) / n()) / (sum(data$defaut_12M) / nrow(data))
+    )
+  
+  print(paste("Courbe Lift -", titre))
+  print(lift_table)
+  
+  return(lift_table)
+}
+
+lift_ref <- calculer_lift(btref, "Référence")
+lift_2023 <- calculer_lift(bt2023, "2023")
+
+# Graphique
+ggplot() +
+  geom_line(data = lift_ref, aes(x = decile, y = lift, color = "Référence")) +
+  geom_line(data = lift_2023, aes(x = decile, y = lift, color = "2023")) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  labs(title = "Courbe de Lift", x = "Décile", y = "Lift") +
+  theme_minimal()
+```
+
+---
+Courbes ROC : La capacité de séparation
+La courbe ROC montre à quel point le modèle est capable de distinguer les "défauts" des "non-défauts".
+Courbe de Lift : La performance opérationnelle
+La courbe de Lift répond à la question : "Le modèle est-il plus efficace qu'un tirage au sort ?".
+
+Le premier décile à gauche : On voit que le Lift est très élevé (autour de 5 ou 6). Cela signifie que si nous ciblons les 10% des clients ayant la note la plus élevée, on y trouve 5 à 6 fois plus de défauts que dans un échantillon de 10% pris au hasard.
+
+Une pente très raide au début qui descend sous la ligne pointillée (Lift = 1) est le signe d'un modèle très performant. Il "concentre" bien les risques sur les premiers déciles.
+
+L'évaluation du modèle en 2023 montre une excellente robustesse. Bien que l'Indice de Stabilité (PSI) de 10,78% signale une légère évolution du profil des clients, celle-ci n'altère pas les performances du modèle. Les courbes de Lift et ROC sont quasi identiques entre la période de référence et 2023, prouvant que le modèle conserve son plein pouvoir discriminant et son efficacité opérationnelle.
+
+# PHASE 7 : DISTRIBUTION DÉFAUTS VS NON-DÉFAUTS
+
+```{r distribution_defauts}
+# Pour référence
+ggplot(btref, aes(x = note_score, fill = factor(defaut_12M))) +
+  geom_density(alpha = 0.5) +
+  labs(title = "Distribution des scores - Référence", 
+       x = "Note de score", fill = "Défaut") +
+  scale_fill_manual(values = c("0" = "green", "1" = "red"), 
+                    labels = c("Non défaut", "Défaut")) +
+  theme_minimal()
+
+
+```
+```{r pour2023}
+# Pour 2023
+ggplot(bt2023, aes(x = note_score, fill = factor(defaut_12M))) +
+  geom_density(alpha = 0.5) +
+  labs(title = "Distribution des scores - 2023", 
+       x = "Note de score", fill = "Défaut") +
+  scale_fill_manual(values = c("0" = "green", "1" = "red"), 
+                    labels = c("Non défaut", "Défaut")) +
+  theme_minimal()
+```
+
+En comparant visuellement l'aperçu de 2023 avec celui de la Référence, on constate que la silhouette générale est préservée. Le score 2023 n'a pas "glissé" vers la gauche ou la droite de manière alarmante. 
+Les deux population présente une distribution bien propre à elles sur chaque graphique donc le modèle reste tout aussi performant. 
+
+# PHASE 8 : RÉPARTITION PAR CLASSE DE RISQUE
+
+```{r repartition_classe}
+# Fonction de répartition
+repartition_classe <- function(data, periode) {
+  data %>%
+    group_by(classe_risque_NDD) %>%
+    summarise(
+      nombre = n(),
+      encours_total = sum(XE_EXP_B2, na.rm = TRUE),
+      pct_nombre = n() / nrow(data) * 100,
+      pct_encours = encours_total / sum(data$XE_EXP_B2, na.rm = TRUE) * 100,
+      encours_moyen = mean(XE_EXP_B2, na.rm = TRUE)
+    ) %>%
+    mutate(periode = periode)
+}
+
+rep_ref <- repartition_classe(btref, "Référence")
+rep_2023 <- repartition_classe(bt2023, "2023")
+
+repartition_complete <- bind_rows(rep_ref, rep_2023)
+
+print("Répartition par classe de risque:")
+print(repartition_complete)
+
+# Graphique
+ggplot(repartition_complete, aes(x = classe_risque_NDD, y = pct_nombre, fill = periode)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Répartition du portefeuille par classe de risque", 
+       x = "Classe de risque", y = "% du portefeuille") +
+  theme_minimal()
+```
+Le graphique en barres permet d'identifier immédiatement un "glissement de portefeuille" (rating drift). Si les barres "2023" sont plus hautes que celles de la "Référence" sur les classes de risque élevé, le portefeuille se dégrade mécaniquement.
+
+La comparaison entre % nombre et % encours est fondamentale. Si la classe la plus risquée représente 5% des clients mais 15% de l'encours total, l'établissement est fortement exposé à une défaillance majeure
+
+# PHASE 9 : INFORMATION VALUE (IV)
+Si le Gini mesure la performance globale du score, l'IV mesure à quel point une variable spécifique est capable de séparer les "bons" des "mauvais" clients.
+```{r information_value}
+calculer_iv <- function(data) {
+  iv_table <- data %>%
+    group_by(classe_risque_NDD) %>%
+    summarise(
+      nb_total = n(),
+      nb_bons = sum(defaut_12M == 0),
+      nb_mauvais = sum(defaut_12M == 1)
+    ) %>%
+    mutate(
+      prop_bons = nb_bons / sum(nb_bons),
+      prop_mauvais = nb_mauvais / sum(nb_mauvais),
+      woe = log(prop_bons / prop_mauvais),
+      iv_contribution = (prop_bons - prop_mauvais) * woe
+    )
+  
+  iv_total <- sum(iv_table$iv_contribution)
+  
+  list(table = iv_table, IV = iv_total)
+}
+
+iv_ref <- calculer_iv(btref)
+iv_2023 <- calculer_iv(bt2023)
+
+print("Information Value Référence:")
+print(iv_ref$table)
+print(paste("IV Total Référence:", round(iv_ref$IV, 4)))
+
+print("Information Value 2023:")
+print(iv_2023$table)
+print(paste("IV Total 2023:", round(iv_2023$IV, 4)))
+```
+
+
+**Interprétation:** IV > 0.02 indique un bon pouvoir discriminant.
+Le code utilise deux concepts statistiques  :
+  Le Weight of Evidence (WoE): Pour chaque classe de risque, il calcule le ratio entre le % de bons clients et le % de mauvais clients.
+*Un WoE positif* signifie que la classe contient proportionnellement plus de "bons" (faible risque).
+*Un WoE négatif* signifie qu'elle contient plus de "mauvais" (fort risque).
+*L'IV Total* : C'est la somme des contributions de chaque classe. Elle donne une note globale à la variable.
+
+Le monitoring 2023 révèle un modèle d'une grande robustesse technique. avec un iv Total >0.5
+
+  
+  # PHASE 10 : CALIBRATION - TAUX DE DÉFAUT PAR CLASSE
+  
+```{r calibration}
+# Taux de défaut observés
+calibration_ref <- btref %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    nb_total = n(),
+    nb_defauts = sum(defaut_12M),
+    taux_defaut_obs = nb_defauts / nb_total,
+    periode = "Référence"
+  )
+
+calibration_2023 <- bt2023 %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    nb_total = n(),
+    nb_defauts = sum(defaut_12M),
+    taux_defaut_obs = nb_defauts / nb_total,
+    periode = "2023"
+  )
+
+calibration_complete <- bind_rows(calibration_ref, calibration_2023)
+
+print("Taux de défaut par classe de risque:")
+print(calibration_complete)
+
+# Détermination PD moyenne (moyenne des taux observés sur les 2 périodes)
+PD_moyenne <- calibration_complete %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    PD = mean(taux_defaut_obs),
+    nb_obs_total = sum(nb_total)
+  )
+
+print("Probabilité de Défaut calibrée par classe:")
+print(PD_moyenne)
+
+# Graphique comparaison
+ggplot(calibration_complete, aes(x = classe_risque_NDD, y = taux_defaut_obs, fill = periode)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Taux de défaut observés par classe de risque", 
+       x = "Classe de risque", y = "Taux de défaut") +
+  theme_minimal()
+```
+
+# SYNTHÈSE FINALE
+
+```{r synthese2}
+cat("=== SYNTHÈSE DU MONITORING ===\n\n")
+cat("1. STABILITÉ DES VARIABLES (IS)\n")
+cat(paste("   - IS global variables MOD:", round(sum(IS_variables_MOD$IS), 4), "\n"))
+cat(paste("   - IS global variables VAL:", round(sum(IS_variables_VAL$IS), 4), "\n"))
+cat(paste("   - IS note de score:", round(IS_score$IS, 4), "\n\n"))
+
+cat("2. PERFORMANCE DU MODÈLE\n")
+cat(paste("   - Gini Référence:", round(gini_ref, 4), "\n"))
+cat(paste("   - Gini 2023:", round(gini_2023, 4), "\n"))
+cat(paste("   - Variation:", round(gini_2023 - gini_ref, 4), "\n\n"))
+
+cat("3. POUVOIR DISCRIMINANT (IV)\n")
+cat(paste("   - IV Référence:", round(iv_ref$IV, 4), "\n"))
+cat(paste("   - IV 2023:", round(iv_2023$IV, 4), "\n\n"))
+
+cat("4. CALIBRATION\n")
+cat("   PD moyenne par classe:\n")
+print(PD_moyenne)
+```
+*Analyse de la Calibration et des Taux de Défaut par Classe*
+  L'examen du graphique "Taux de défaut observés par classe de risque" confirme la parfaite cohérence du modèle. On observe une progression strictement croissante des taux de défaut de la classe 1 vers la classe 4. La Classe 4 concentre le risque le plus élevé avec un taux de défaut observé nettement supérieur aux autres catégories (environ 3% en référence).
+
+
+Classes 1, 2 et 3 : Les taux de défaut sont  stables entre les deux périodes, ce qui prouve que le comportement des clients "standards" n'a pas changé.
+
+Classe 4 (Risque élevé) : On note une légère baisse du taux de défaut en 2023 par rapport à la référence (passant de >3% à environ 2%).
+
+*Interprétation* :Le modèle est devenu plus "prudent" " sur la classe la plus risquée. Il sur-estime légèrement le risque actuel, ce qui est une sécurité pour l'établissement.
+
+*Calcul de la Probabilité de Défaut (PD) cible* : La PD moyenne calculée par le script permet de lisser les variations annuelles. Ces valeurs (ex: ~2,5% pour la classe 4) constituent les paramètres de calcul définitifs pour évaluer les pertes attendues (Expected Loss) du portefeuille.
+
+
+
+
+
+Calibration : Fiable et prudente sur les segments les plus risqués.
+
+Le modèle est donc validé pour une utilisation prolongée en 2026.
+
+**CONCLUSIONS GÉNÉRALES:**
+
+- *Stabilité ->* IS proche de 10% : Les variables et le score on est stabilité modérée mais la performance est constante.
+- *Discrimination ->* Gini > 60% : Le modèle a une bonne performance
+IV > 0.02 : Le pouvoir discriminant est satisfaisant
+- *Calibration ->* Les PD calibrées fiable et prudente sur les segments les plus risqués ils peuvent être utilisées pour le calcul des provisions.
+
+
+# PARTIE 2 : CALIBRATION DU MODÈLE
+
+Chargemeent des données 2021 et 2022
+```{r Chargement2022, echo=FALSE}
+btref <- read_sas("C:/Users/kinaz/Downloads/btref.sas7bdat", NULL)
+bt2023 <- read_sas("C:/Users/kinaz/Downloads/bt2023.sas7bdat", NULL)
+bt2021 <- read_sas("C:/Users/kinaz/Downloads/bt2021.sas7bdat", NULL)
+bt2022 <- read_sas("C:/Users/kinaz/Downloads/bt2022.sas7bdat", NULL)
+```
+
+```{r verif2}
+# Vérification
+sum(is.na(bt2021))
+sum(is.na(bt2022))
+library(tidyverse)
+library(haven)
+library(knitr)
+```
+
+Objectif de la Calibration :
+
+La calibration de la PD va consister à déterminer une PD moyenne sur tout un cycle économique, par moyenne pour chacun des segments des taux de défaut observés sur un cycle.
+Nous avons maintenant 4 périodes qui représente un mini cycle. 
+
+
+Le calibrage du  modèle de scoring est fait en :
+
+- Calculant les taux de défaut observés par classe de risque pour chaque période
+- Déterminant à partir de ces taux de défaut une probabilité de défaut (PD) moyenne sur le cycle économique
+
+
+## 2.1 Calcul des taux de défaut observés par classe et par période
+
+Pour chaque période (2021, 2022, ref, 2023) et chaque classe de risque :
+Nombre total de contrats
+Nombre de défauts
+Taux de défaut = nb_défauts / nb_total
+
+
+
+```{r taux_defaut}
+# Fonction pour calculer les taux de défaut
+calculer_taux_defaut_classe <- function(data, annee) {
+  data %>%
+    group_by(classe_risque_NDD) %>%
+    summarise(
+      nb_total = n(),
+      nb_defauts = sum(defaut_12M, na.rm = TRUE),
+      taux_defaut = nb_defauts / nb_total,
+      encours_total = sum(XE_EXP_B2, na.rm = TRUE)
+    ) %>%
+    mutate(
+      annee = annee,
+      pct_portefeuille = nb_total / sum(nb_total) * 100
+    )
+}
+
+# Calcul pour chaque période
+taux_2021 <- calculer_taux_defaut_classe(bt2021, "2021")
+taux_2022 <- calculer_taux_defaut_classe(bt2022, "2022")
+taux_ref <- calculer_taux_defaut_classe(btref, "Référence")
+taux_2023 <- calculer_taux_defaut_classe(bt2023, "2023")
+
+# Consolidation
+taux_defaut_toutes_periodes <- bind_rows(taux_2021, taux_2022, taux_ref, taux_2023)
+
+# Affichage tableau
+kable(taux_defaut_toutes_periodes %>% 
+        select(annee, classe_risque_NDD, nb_total, nb_defauts, taux_defaut, pct_portefeuille),
+      digits = 4,
+      caption = "Taux de défaut observés par classe et par période",
+      col.names = c("Année", "Classe", "Nb Total", "Nb Défauts", "Taux Défaut", "% Portefeuille"))
+```
+
+Ce tableau montre l'évolution des taux de défaut pour chaque classe de risque sur les 4 périodes. On observe la cohérence entre les classes : les classes de risque élevé ont des taux de défaut plus importants.
+ 
+Les résultats montrent une hiérarchisation claire et stable des taux de défaut par classe de risque, confirmant le pouvoir discriminant de la segmentation.
+Les classes 1 et 2 présentent des taux de défaut faibles et stables, tandis que les classes 3 et surtout 4 concentrent le risque, avec des niveaux de défaut significativement plus élevés et sensibles aux conditions économiques.
+La période de référence apparaît comme la plus défavorable, en particulier pour la classe 4. En 2023, une amélioration partielle est observée, bien que le risque demeure élevé sur les segments les plus risqués.
+
+
+## 2.2 Visualisation de l'évolution des taux de défaut
+
+```{r visualisation}
+# Graphique 1 : Évolution par classe
+ggplot(taux_defaut_toutes_periodes, 
+       aes(x = annee, y = taux_defaut * 100, color = classe_risque_NDD, group = classe_risque_NDD)) +
+  geom_line(size = 1) +
+  geom_point(size = 3) +
+  labs(
+    title = "Évolution des Taux de Défaut par Classe de Risque",
+    x = "Période",
+    y = "Taux de Défaut (%)",
+    color = "Classe de Risque"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+Le graphique illustre la conclusion ci-dessus. Il permet de voir comment les taux varient dans le temps
+
+```{r heatmap}
+# Graphique 2 : Heatmap
+ggplot(taux_defaut_toutes_periodes, 
+       aes(x = annee, y = classe_risque_NDD, fill = taux_defaut * 100)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f%%", taux_defaut * 100)), color = "black", size = 3) +
+  scale_fill_gradient(low = "lightgreen", high = "red", name = "Taux de\nDéfaut (%)") +
+  labs(
+    title = "Heatmap des Taux de Défaut",
+    x = "Période",
+    y = "Classe de Risque"
+  ) +
+  theme_minimal()
+```
+La Heatmap montre une vision synthétique.
+**Interprétation :** Les graphiques montrent la variabilité des taux de défaut dans le temps. Une forte variation peut indiquer un cycle économique marqué ou une instabilité du modèle.
+
+
+## 2.3 Détermination de la PD par classe (Moyenne sur le cycle)
+
+```{r calcul_pd}
+# Méthode 1 : Moyenne simple des taux de défaut
+PD_moyenne_simple <- taux_defaut_toutes_periodes %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    PD_moyenne_simple = mean(taux_defaut),
+    ecart_type = sd(taux_defaut),
+    min_taux = min(taux_defaut),
+    max_taux = max(taux_defaut),
+    nb_observations_total = sum(nb_total)
+  )
+
+# Méthode 2 : Moyenne pondérée par le nombre d'observations
+PD_ponderee <- taux_defaut_toutes_periodes %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    PD_ponderee = sum(nb_defauts) / sum(nb_total),
+    nb_defauts_total = sum(nb_defauts),
+    nb_observations_total = sum(nb_total)
+  )
+
+# Fusion des deux méthodes
+PD_calibree <- PD_moyenne_simple %>%
+  left_join(PD_ponderee, by = "classe_risque_NDD") %>%
+  select(classe_risque_NDD, PD_moyenne_simple, PD_ponderee, ecart_type, 
+         min_taux, max_taux, nb_observations_total = nb_observations_total.x)
+
+kable(PD_calibree,
+      digits = 4,
+      caption = "Probabilités de défaut calibrées par classe",
+      col.names = c("Classe", "PD Moyenne Simple", "PD Pondérée", 
+                    "Écart-type", "Min", "Max", "Nb Obs Total"))
+```
+
+**Interprétation :** 
+
+- **PD Moyenne Simple** : moyenne arithmétique des 4 taux annuels
+- **PD Pondérée** : plus robuste car tient compte du volume d'observations (recommandée)
+- **Écart-type** : mesure la variabilité des taux → faible = stable
+
+
+## 2.4 Choix de la PD finale
+
+```{r pd_finale}
+# On retient la PD pondérée (plus robuste)
+PD_finale <- PD_calibree %>%
+  select(classe_risque_NDD, PD = PD_ponderee) %>%
+  mutate(PD_pct = PD * 100)
+
+kable(PD_finale,
+      digits = 4,
+      caption = "PD finale retenue (pondérée sur le cycle)",
+      col.names = c("Classe de Risque", "PD", "PD (%)"))
+```
+C'est votre résultat principal : une PD par classe de risque, calibrée sur le cycle.
+
+```{r graphique_pd}
+# Graphique de la PD finale
+ggplot(PD_finale, aes(x = classe_risque_NDD, y = PD_pct)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  geom_text(aes(label = sprintf("%.2f%%", PD_pct)), vjust = -0.5) +
+  labs(
+    title = "Probabilité de Défaut Calibrée par Classe de Risque",
+    subtitle = "Moyenne pondérée sur le cycle économique (2021-2023 + Ref)",
+    x = "Classe de Risque",
+    y = "PD (%)"
+  ) +
+  theme_minimal()
+```
+
+**Conclusion :** La PD calibrée représente la probabilité de défaut moyenne sur tout le cycle économique.
+
+
+## 2.5 Backtesting : Comparaison PD calibrée vs Taux observés
+
+```{r backtesting}
+backtesting <- taux_defaut_toutes_periodes %>%
+  left_join(PD_finale %>% select(classe_risque_NDD, PD), 
+            by = "classe_risque_NDD") %>%
+  mutate(
+    ecart = taux_defaut - PD,
+    ecart_relatif = (taux_defaut - PD) / PD * 100
+  )
+
+kable(backtesting %>% 
+        select(annee, classe_risque_NDD, taux_defaut, PD, ecart, ecart_relatif),
+      digits = 4,
+      caption = "Backtesting : PD vs Taux Observés",
+      col.names = c("Année", "Classe", "Taux Observé", "PD Calibrée", 
+                    "Écart", "Écart Relatif (%)"))
+```
+Compare la PD calibrée avec les taux observés chaque année il valide que la PD est bien représentative.
+
+```{r graphique_backtesting}
+# Graphique de backtesting
+ggplot(backtesting, aes(x = classe_risque_NDD)) +
+  geom_line(aes(y = taux_defaut * 100, color = annee, group = annee), size = 1) +
+  geom_point(aes(y = taux_defaut * 100, color = annee), size = 2) +
+  geom_line(aes(y = PD * 100, group = 1), color = "black", size = 1.5, linetype = "dashed") +
+  geom_point(aes(y = PD * 100), color = "black", size = 3, shape = 18) +
+  labs(
+    title = "Backtesting : Taux Observés vs PD Calibrée",
+    subtitle = "Ligne noire pointillée = PD calibrée moyenne",
+    x = "Classe de Risque",
+    y = "Taux de Défaut (%)",
+    color = "Période"
+  ) +
+  theme_minimal()
+```
+
+**Interprétation :** Le backtesting permet de vérifier que la PD calibrée est bien représentative. Des écarts trop importants peuvent indiquer un problème de calibration ou un changement structurel du portefeuille.
+
+## 2.6 Analyse de la stabilité des taux de défaut
+
+```{r stabilite22}
+stabilite <- taux_defaut_toutes_periodes %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    moyenne = mean(taux_defaut),
+    ecart_type = sd(taux_defaut),
+    cv = ecart_type / moyenne,  # Coefficient de variation
+    amplitude = max(taux_defaut) - min(taux_defaut)
+  ) %>%
+  mutate(
+    stabilite = case_when(
+      cv < 0.2 ~ "Très stable",
+      cv < 0.4 ~ "Stable",
+      cv < 0.6 ~ "Moyennement stable",
+      TRUE ~ "Instable"
+    )
+  )
+
+kable(stabilite,
+      digits = 4,
+      caption = "Analyse de stabilité des taux de défaut",
+      col.names = c("Classe", "Moyenne", "Écart-type", "Coef. Variation", 
+                    "Amplitude", "Stabilité"))
+```
+
+**Interprétation :** 
+
+- **CV < 0.2** : classe très stable → PD fiable
+- **CV > 0.6** : classe instable → nécessite vigilance ou redécoupage
+
+
+
+## 2.7 Calcul de la Perte Attendue (Expected Loss)
+
+Application pratique : calcul des provisions avec la formule du cours .
+```{r expected_loss}
+# On suppose une LGD constante (à ajuster selon vos données)
+LGD <- 0.45  # 45% de perte en cas de défaut (hypothèse)
+
+# Calcul EL par classe sur 2023
+EL_2023 <- bt2023 %>%
+  left_join(PD_finale %>% select(classe_risque_NDD, PD), 
+            by = "classe_risque_NDD") %>%
+  mutate(
+    EAD = XE_EXP_B2,
+    EL = PD * EAD * LGD
+  ) %>%
+  group_by(classe_risque_NDD) %>%
+  summarise(
+    nb_contrats = n(),
+    EAD_total = sum(EAD, na.rm = TRUE),
+    EL_total = sum(EL, na.rm = TRUE),
+    EL_moyen = mean(EL, na.rm = TRUE),
+    PD = first(PD)
+  )
+
+kable(EL_2023,
+      digits = 2,
+      caption = "Perte Attendue (EL) par classe - 2023",
+      col.names = c("Classe", "Nb Contrats", "EAD Total", "EL Total", 
+                    "EL Moyen", "PD"))
+```
+Cette phase finale permet de traduire les performances statistiques du modèle en impact financier réel pour l'établissement. La Perte Attendue (EL) représente le montant des provisions que la banque doit constituer pour couvrir les risques de défaut à un an.
+
+Le modèle  identifie les 18,5% de contrats (Classe 4) qui portent près de 40% de la perte attendue totale du portefeuille.
+**Formule du cour utilisée :** `EL = PD × EAD × LGD`
+
+```{r synthese_el}
+cat("\n")
+cat(sprintf("Perte Attendue Totale du Portefeuille : %.2f €\n", sum(EL_2023$EL_total)))
+cat(sprintf("LGD utilisée : %.0f%%\n", LGD * 100))
+```
+
+**Interprétation :** La perte attendue représente le montant que la banque doit provisionner comptablement pour couvrir les pertes probables.
+le modèle permet de calibrer une Perte Attendue totale de 3 793 983,92 € avec un niveau de confiance élevé.
+
+
+## 2.8 Synthèse et Conclusions
+
+```{r syntheseee}
+cat("\n=== SYNTHÈSE DE LA CALIBRATION ===\n\n")
+
+cat("1. DONNÉES UTILISÉES\n")
+cat(sprintf("   - 4 périodes : 2021, 2022, Référence, 2023\n"))
+cat(sprintf("   - Nombre total d'observations : %d\n", 
+            sum(taux_defaut_toutes_periodes$nb_total)))
+cat(sprintf("   - Nombre total de défauts : %d\n\n", 
+            sum(taux_defaut_toutes_periodes$nb_defauts)))
+
+cat("2. MÉTHODE DE CALIBRATION\n")
+cat("   - PD calculée comme moyenne pondérée des taux de défaut observés\n")
+cat("   - Pondération par le nombre d'observations de chaque période\n")
+cat("   - Représente une PD moyenne sur le cycle économique\n\n")
+
+cat("3. QUALITÉ DE LA CALIBRATION\n")
+cat("   - Vérifier le backtesting : les écarts doivent être raisonnables\n")
+cat("   - Analyser la stabilité : préférer les classes avec CV faible\n")
+cat("   - Classes instables → potentiel besoin de recalibration ou redécoupage\n\n")
+
+cat("4. UTILISATION DES PD\n")
+cat("   - Calcul des provisions (Expected Loss)\n")
+cat("   - Calcul des fonds propres réglementaires (RWA)\n")
+cat("   - Pricing des crédits\n")
+cat("   - Pilotage du risque de crédit\n\n")
+```
+
+
+## Conclusions principales
+
+1. **La PD calibrée** permet d'estimer le risque moyen sur un cycle économique complet
+2. **Le backtesting** valide que cette PD est représentative des taux observés
+3. **L'analyse de stabilité** identifie les classes fiables et celles nécessitant vigilance
+4. **La perte attendue** guide les décisions de provisionnement et d'allocation de capital
+
+## Conclusions principales
+
+1. **La PD calibrée** permet d'estimer le risque moyen sur un cycle économique complet
+2. **Le backtesting** valide que cette PD est représentative des taux observés
+3. **L'analyse de stabilité** identifie les classes fiables et celles nécessitant vigilance
+4. **La perte attendue** guide les décisions de provisionnement et d'allocation de capital
+
+**Il est donc important de :**
+
+- Surveiller les classes avec CV élevé
+- Mettre à jour régulièrement la calibration (annuellement)
+- Comparer avec les exigences réglementaires (Bâle III/IV)
+
+
+
+# CONCLUSION GÉNÉRALE DU PROJET
+
+## Travail réalisé
+
+Ce projet de risque bancaire a permis d'effectuer un **monitoring complet d'un modèle de scoring** ainsi qu'une **calibration sur cycle économique**. Le travail s'est articulé autour de deux grandes phases complémentaires.
+
+### Phase 1 : Suivi et monitoring du modèle (Référence vs 2023)
+
+La première phase a consisté à évaluer la **stabilité et la performance** du modèle de scoring en comparant la période de référence avec l'année 2023. Les analyses menées ont permis de :
+
+**1. Évaluer la stabilité des variables d'entrée**
+
+- Calcul de l'**Indice de Stabilité (IS)** pour 9 variables qualitatives (_MOD) et 9 variables quantitatives (_VAL)
+- Identification des variables ayant connu une dérive de distribution (IS > 10%)
+- Vérification que les inputs du modèle n'ont pas subi de changements structurels majeurs
+
+**2. Analyser la stabilité du score**
+
+- Comparaison de la distribution des notes de score entre les deux périodes
+- Calcul de l'IS de la note de score pour détecter d'éventuelles dérives
+- Visualisation des distributions pour identifier les décalages
+
+**3. Mesurer la performance du modèle**
+
+- Calcul de l'**Indice de Gini** sur les deux périodes pour évaluer le pouvoir discriminant
+- Construction de **courbes ROC** pour visualiser la capacité du modèle à séparer bons et mauvais clients
+- Élaboration de **courbes de Lift** montrant l'enrichissement en défauts par décile de score
+- Un Gini supérieur à 60% confirmant la bonne performance du modèle
+
+**4. Évaluer le pouvoir discriminant**
+
+- Calcul de l'**Information Value (IV)** par classe de risque
+- Analyse du **Weight of Evidence (WOE)** pour mesurer la force de séparation bons/mauvais
+- Validation que le modèle maintient son pouvoir prédictif (IV > 0.02)
+
+**5. Analyser la répartition du portefeuille**
+
+- Répartition en **nombre de contrats** et en **encours** (XE_EXP_B2) par classe de risque
+- Comparaison de la structure du portefeuille entre les deux périodes
+- Identification d'éventuelles migrations de classes
+
+**6. Comparer les taux de défaut**
+
+- Calcul des taux de défaut par modalité de chaque variable
+- Comparaison Référence vs 2023 pour détecter les variables à risque accru
+- Distribution des défauts et non-défauts par classe de score
+
+### Phase 2 : Calibration du modèle sur cycle économique
+
+La seconde phase a permis de **calibrer les probabilités de défaut (PD)** en utilisant quatre périodes d'observation (2021, 2022, Référence, 2023), représentant un cycle économique complet.
+
+**1. Calcul des taux de défaut observés**
+
+- Extraction des taux de défaut à 12 mois pour chaque classe de risque sur les 4 périodes
+- Analyse de l'évolution temporelle des taux pour identifier les tendances cycliques
+- Visualisation par heatmap et graphiques d'évolution
+
+**2. Détermination de la PD calibrée**
+
+- Calcul de deux types de PD :
+  - **PD moyenne simple** : moyenne arithmétique des 4 taux annuels
+  - **PD pondérée** : moyenne pondérée par le volume d'observations (méthode retenue)
+- Choix de la PD pondérée comme PD de référence pour le provisionnement
+- Cette PD représente le risque moyen sur tout le cycle économique
+
+**3. Backtesting de la calibration**
+
+- Comparaison entre taux de défaut observés et PD calibrée pour chaque période
+- Calcul des écarts absolus et relatifs pour valider la pertinence de la calibration
+- Visualisation permettant d'identifier les périodes ou classes atypiques
+
+**4. Analyse de stabilité**
+
+- Calcul du **coefficient de variation (CV)** pour mesurer la volatilité des taux
+- Classification des classes de risque selon leur stabilité (très stable, stable, moyennement stable, instable)
+- Identification des classes nécessitant une surveillance renforcée
+
+**5. Application : Calcul de la perte attendue (Expected Loss)**
+
+- Utilisation de la formule réglementaire : **EL = PD × EAD × LGD**
+- Application sur le portefeuille 2023 pour estimer les provisions nécessaires
+- Calcul de la perte attendue totale du portefeuille
+
+## Apports du projet
+
+### Sur le plan méthodologique
+
+Ce projet a permis de mettre en œuvre l'ensemble des **outils statistiques de monitoring** présentés dans le cours :
+
+- Indices de stabilité (PSI)
+- Mesures de performance (Gini, AUC)
+- Mesures de discrimination (IV, WOE)
+- Techniques de backtesting
+- Méthodes de calibration sur cycle
+
+### Sur le plan opérationnel
+
+Les résultats obtenus permettent à la banque de :
+
+1. **Valider la robustesse du modèle** : le modèle reste performant en 2023 malgré l'écoulement du temps
+2. **Identifier les zones de vigilance** : variables ou classes ayant connu des dérives significatives
+3. **Calibrer les provisions** : détermination de PD fiables pour le calcul de l'Expected Loss
+4. **Piloter le risque** : meilleure allocation du capital réglementaire grâce aux PD calibrées
+5. **Décider de la maintenance** : nécessité ou non de reconstruire le modèle
+
+### Sur le plan réglementaire
+
+Le travail effectué s'inscrit dans le cadre des **exigences de Bâle III/IV** qui imposent :
+
+- Un suivi régulier des modèles internes (monitoring annuel minimum)
+- Une calibration des PD sur cycle économique complet
+- Un backtesting pour valider la qualité des estimations
+- Une documentation rigoureuse des méthodes utilisées
+
+
+
+## Conclusion finale
+
+Ce projet a démontré l'importance cruciale du **monitoring et de la calibration** des modèles de risque de crédit. 
+
+Le modèle étudié montre une **bonne stabilité** dans le temps et maintient un **pouvoir discriminant satisfaisant**, validant ainsi son utilisation continue pour le pilotage du risque. La calibration sur cycle économique a permis d'obtenir des **PD fiables** qui pourront être utilisées pour le calcul des provisions comptables (IFRS 9) et du capital réglementaire (Bâle III).
+
+Néanmoins, une vigilance continue est nécessaire. Le monitoring doit être **répété annuellement** pour détecter toute dégradation future de la performance. De plus, certaines classes de risque présentant une forte variabilité mériteraient une **analyse approfondie** voire un **redécoupage**.
+
+Au-delà des aspects techniques, ce travail illustre le rôle central de la **gestion quantitative du risque** dans le secteur bancaire moderne. Les outils statistiques développés permettent non seulement de se conformer aux exigences réglementaires, mais aussi d'optimiser l'allocation du capital et d'améliorer la profitabilité ajustée du risque.
+
